@@ -1,0 +1,649 @@
+---
+title: "Psychosocial vulnerability and multimorbidity in adults aged 65 and older, BRFSS 2023"
+author: "Prince Obed Boateng"
+date: "`r Sys.Date()`"
+output:
+  html_document:
+    toc: true
+    toc_depth: 2
+params:
+  run_mi: true
+---
+
+```{r setup, include = FALSE}
+knitr::opts_chunk$set(echo = TRUE, message = FALSE, warning = FALSE, comment = "")
+```
+
+# Overview
+
+This document runs the full analysis for the Advanced Data Analysis final project.
+Each step has a short explanation, the code, and its output.
+
+* **Data:** 2023 Behavioral Risk Factor Surveillance System (BRFSS), 33 states and the
+  District of Columbia that fielded the Social Determinants and Health Equity module in
+  the main (LLCP2023) file.
+* **Exposure:** psychosocial vulnerability (PVI), the number of two indicators
+  (loneliness, lack of social and emotional support): low (0), moderate (1), high (2).
+* **Outcomes:** number of eight chronic conditions (primary) and four cardiometabolic
+  conditions (secondary).
+* **Model:** survey-weighted quasi-Poisson regression, giving count ratios (CRs).
+* **Effect modification:** PVI x sex interaction, design-based Wald test, for both outcomes.
+
+The input file `data/brfss2023_pvi_extract.csv` is made from the CDC file in section 0
+below (see README). Set `params$run_mi` to `false` to skip multiple imputation (several
+hours); saved imputation results in `output/count_ratios_MI.csv` are used if present.
+
+```{r packages}
+suppressPackageStartupMessages({
+  library(dplyr)
+  library(survey)
+  library(mice)
+  library(mitools)
+})
+options(survey.lonely.psu = "adjust")
+
+DATA_PATH <- "data/brfss2023_pvi_extract.csv"
+OUT_DIR   <- "output"
+M_IMP     <- 10          # number of imputed datasets
+XPT_PATH  <- "LLCP2023.XPT"   # full CDC file, needed only to rebuild the extract
+dir.create(OUT_DIR, showWarnings = FALSE)
+dir.create("data", showWarnings = FALSE)
+```
+
+# 0. Make the data extract
+
+The full 2023 BRFSS file (`LLCP2023.XPT`, about 1 GB) is downloaded from
+https://www.cdc.gov/brfss/annual_data/annual_2023.html and unzipped into the project
+folder. This step keeps all respondents in the 34 module jurisdictions (all ages, so the
+survey design is complete) and only the variables used in the analysis, and saves them
+as `data/brfss2023_pvi_extract.csv`. It runs only if that file does not already exist.
+
+```{r extract}
+module_fips <- c(1, 2, 4, 5, 6, 9, 10, 11, 13, 15, 16, 17, 18, 19, 20, 22, 23,
+                 25, 27, 28, 29, 30, 32, 33, 34, 35, 37, 38, 44, 45, 49, 51,
+                 54, 55)
+stopifnot(length(module_fips) == 34)
+
+if (!file.exists(DATA_PATH)) {
+  if (!file.exists(XPT_PATH)) stop("Put LLCP2023.XPT in the project folder or the extract in data/.")
+  full <- haven::read_xpt(XPT_PATH)
+  names(full) <- toupper(names(full))
+  vars <- c("_STATE", "_STSTR", "_PSU", "_LLCPWT",
+            "SDLONELY", "EMTSUPRT", "LSATISFY", "SDHSTRE1",
+            "BPHIGH6", "CVDCRHD4", "CVDSTRK3", "ASTHMA3", "CHCCOPD3",
+            "CHCKDNY2", "HAVARTH4", "HAVARTH5", "HAVARTH3", "_DRDXAR2", "DIABETE4",
+            "_AGE80", "SEXVAR", "_RACEGR3", "_EDUCAG", "MARITAL", "VETERAN3",
+            "_URBSTAT", "MENTHLTH", "_INCOMG1", "NUMADULT", "HHADULT", "CHILDREN")
+  ext <- as.data.frame(full[full$`_STATE` %in% module_fips, intersect(vars, names(full))])
+  ext[] <- lapply(ext, function(x) { attributes(x) <- NULL; x })   # drop SAS labels
+  cat("All 2023 respondents:", nrow(full), " Kept:", nrow(ext), "\n")
+  write.csv(ext, DATA_PATH, row.names = FALSE, na = "")
+  rm(full, ext); invisible(gc())
+} else {
+  cat("Using existing extract:", DATA_PATH, "\n")
+}
+```
+
+# 1. Read data and check variables
+
+The extract keeps all respondents (all ages) in the 34 module jurisdictions, because
+the survey design needs every respondent in each stratum.
+
+```{r read}
+raw <- read.csv(DATA_PATH, check.names = FALSE)
+names(raw) <- toupper(names(raw))
+cat("Rows:", nrow(raw), " Columns:", ncol(raw), "\n")
+
+mod_vars    <- c("EMTSUPRT", "SDLONELY", "LSATISFY", "SDHSTRE1")
+cond_vars   <- c("BPHIGH6", "CVDCRHD4", "CVDSTRK3", "ASTHMA3", "CHCCOPD3",
+                 "CHCKDNY2", "DIABETE4")
+design_vars <- c("_STATE", "_STSTR", "_PSU", "_LLCPWT")
+cov_vars    <- c("_AGE80", "SEXVAR", "_RACEGR3", "_EDUCAG", "MARITAL",
+                 "VETERAN3", "_URBSTAT", "MENTHLTH", "_INCOMG1")
+
+# Arthritis: 2023 question HAVARTH4, else CDC's calculated _DRDXAR2
+arth_var <- intersect(c("HAVARTH4", "HAVARTH5", "HAVARTH3", "_DRDXAR2"), names(raw))[1]
+if (is.na(arth_var)) stop("No arthritis variable found.")
+cat("Arthritis variable used:", arth_var, "\n")
+raw$ARTH_Q <- raw[[arth_var]]
+
+# Household size for living alone: landline = NUMADULT, cell = HHADULT
+for (v in c("NUMADULT", "HHADULT")) if (!v %in% names(raw)) raw[[v]] <- NA_real_
+
+missing_vars <- setdiff(c(design_vars, mod_vars, cond_vars, cov_vars, "CHILDREN"), names(raw))
+if (length(missing_vars) > 0) stop("Missing variables: ", paste(missing_vars, collapse = ", "))
+```
+
+# 2. Recode variables
+
+* Each condition counts as 1 if a doctor, nurse or other health professional ever told
+  the respondent they had it. Pregnancy-only hypertension and diabetes, and borderline
+  hypertension and prediabetes, count as no.
+* Loneliness ("How often do you feel lonely?") is present if always, usually or sometimes.
+* Lack of support ("How often do you get the social and emotional support that you
+  need?") is present if sometimes, rarely or never.
+* PVI is the number of the two indicators present.
+
+```{r recode}
+yn <- function(x) case_when(x == 1 ~ 1L, x == 2 ~ 0L, TRUE ~ NA_integer_)
+
+d <- raw %>%
+  mutate(
+    module_state = `_STATE` %in% module_fips,
+    age65        = `_AGE80` >= 65,
+
+    # Chronic conditions
+    htn   = case_when(BPHIGH6 == 1 ~ 1L, BPHIGH6 %in% c(2, 3, 4) ~ 0L),
+    chd   = yn(CVDCRHD4),
+    strk  = yn(CVDSTRK3),
+    asth  = yn(ASTHMA3),
+    copd  = yn(CHCCOPD3),
+    ckd   = yn(CHCKDNY2),
+    arth  = yn(ARTH_Q),
+    dm    = case_when(DIABETE4 == 1 ~ 1L, DIABETE4 %in% c(2, 3, 4) ~ 0L),
+    mm_count = htn + chd + strk + asth + copd + ckd + arth + dm,   # NA if any NA
+    mm_2plus = as.integer(mm_count >= 2),
+    cm_count = htn + chd + strk + dm,                               # cardiometabolic
+
+    # PVI items (CDC cut points)
+    lonely     = case_when(SDLONELY %in% 1:3 ~ 1L, SDLONELY %in% 4:5 ~ 0L),
+    no_support = case_when(EMTSUPRT %in% 3:5 ~ 1L, EMTSUPRT %in% 1:2 ~ 0L),
+    stressed   = case_when(SDHSTRE1 %in% 1:2 ~ 1L, SDHSTRE1 %in% 3:5 ~ 0L),
+    dissat     = case_when(LSATISFY %in% 3:4 ~ 1L, LSATISFY %in% 1:2 ~ 0L),
+    pvi2 = factor(lonely + no_support, levels = 0:2,
+                  labels = c("Low", "Moderate", "High")),
+    pvi4_n = lonely + no_support + stressed + dissat,
+    pvi4 = factor(pmin(pvi4_n, 2), levels = 0:2,
+                  labels = c("Low (0)", "Moderate (1)", "High (2+)")),
+
+    # Frequent mental distress (14 or more poor mental health days)
+    fmd = case_when(MENTHLTH == 88 ~ 0L,
+                    MENTHLTH %in% 1:13 ~ 0L,
+                    MENTHLTH %in% 14:30 ~ 1L),
+
+    # Covariates
+    age_grp = cut(`_AGE80`, c(64, 69, 74, 79, Inf),
+                  labels = c("65-69", "70-74", "75-79", "80+")),
+    female  = case_when(SEXVAR == 2 ~ 1L, SEXVAR == 1 ~ 0L),
+    race    = factor(case_when(`_RACEGR3` == 1 ~ "White NH",
+                               `_RACEGR3` == 2 ~ "Black NH",
+                               `_RACEGR3` == 5 ~ "Hispanic",
+                               `_RACEGR3` %in% 3:4 ~ "Other NH"),
+                     levels = c("White NH", "Black NH", "Hispanic", "Other NH")),
+    educ    = factor(case_when(`_EDUCAG` %in% 1:4 ~ `_EDUCAG`),
+                     levels = 1:4,
+                     labels = c("<HS", "HS", "Some college", "College grad")),
+    married = case_when(MARITAL %in% c(1, 6) ~ 1L, MARITAL %in% 2:5 ~ 0L),
+    veteran = yn(VETERAN3),
+    n_adults = coalesce(NUMADULT, HHADULT),
+    n_adults = if_else(n_adults %in% c(77, 99), NA_real_, as.numeric(n_adults)),
+    lives_alone = case_when(n_adults == 1 & CHILDREN == 88 ~ 1L,
+                            n_adults >= 2 | CHILDREN %in% 1:87 ~ 0L),
+    urban   = case_when(`_URBSTAT` == 1 ~ 1L, `_URBSTAT` == 2 ~ 0L),
+    income  = factor(case_when(`_INCOMG1` %in% 1:7 ~ `_INCOMG1`)),
+    state   = factor(`_STATE`)
+  )
+
+# Recode checks: raw vs new variable
+table(SDLONELY = d$SDLONELY, lonely = d$lonely, useNA = "ifany")
+table(EMTSUPRT = d$EMTSUPRT, no_support = d$no_support, useNA = "ifany")
+```
+
+# 3. Analytic sample
+
+Complete-case analysis: aged 65 or older, and no missing PVI item, condition or covariate.
+
+```{r sample}
+d <- d %>%
+  mutate(analytic = module_state & age65 &
+           !is.na(mm_count) & !is.na(pvi2) &
+           !is.na(age_grp) & !is.na(female) & !is.na(race) &
+           !is.na(educ) & !is.na(married) & !is.na(veteran) &
+           !is.na(lives_alone) & !is.na(urban))
+
+flow <- tibble(
+  step = c("Respondents in 34 module jurisdictions",
+           "Aged 65+",
+           "Answered both PVI items",
+           "Complete on outcome and covariates (analytic sample)"),
+  n = c(sum(d$module_state),
+        sum(d$module_state & d$age65),
+        sum(d$module_state & d$age65 & !is.na(d$pvi2)),
+        sum(d$analytic))
+)
+knitr::kable(flow)
+write.csv(flow, file.path(OUT_DIR, "flow.csv"), row.names = FALSE)
+
+d <- d %>% dplyr::select(`_STATE`, `_STSTR`, `_PSU`, `_LLCPWT`,
+                  module_state, age65, analytic,
+                  htn, chd, strk, asth, copd, ckd, arth, dm,
+                  mm_count, mm_2plus, cm_count,
+                  lonely, no_support, stressed, dissat, pvi2, pvi4_n, pvi4,
+                  fmd, age_grp, female, race, educ, married, veteran,
+                  n_adults, lives_alone, urban, income, state)
+rm(raw); invisible(gc())
+```
+
+# 4. Survey design
+
+The design uses BRFSS strata (`_STSTR`), primary sampling units (`_PSU`) and the final
+weight (`_LLCPWT`). It is set up on all respondents in the module jurisdictions, then
+restricted to the analytic sample with `subset()`, so standard errors use the full
+sampling structure. Strata are nested within states, so leaving out whole non-module
+states does not change the variance estimates. Standard errors use Taylor series
+linearization.
+
+```{r design}
+des_all <- svydesign(ids = ~`_PSU`, strata = ~`_STSTR`, weights = ~`_LLCPWT`,
+                     nest = TRUE, data = d)
+des <- subset(des_all, analytic)
+```
+
+# 5. Included vs excluded respondents
+
+```{r incl-excl}
+des_elig <- subset(des_all, age65)
+des_elig <- update(des_elig, included = factor(analytic, c(TRUE, FALSE),
+                                               c("Included", "Excluded")))
+inc_exc <- list(
+  n          = table(des_elig$variables$included),
+  age_grp    = svyby(~age_grp,    ~included, des_elig, svymean, na.rm = TRUE),
+  female     = svyby(~female,     ~included, des_elig, svymean, na.rm = TRUE),
+  race       = svyby(~race,       ~included, des_elig, svymean, na.rm = TRUE),
+  mm_count   = svyby(~mm_count,   ~included, des_elig, svymean, na.rm = TRUE),
+  lonely     = svyby(~lonely,     ~included, des_elig, svymean, na.rm = TRUE),
+  no_support = svyby(~no_support, ~included, des_elig, svymean, na.rm = TRUE),
+  pct_missing = round(100 * colMeans(is.na(des_elig$variables[
+    , c("mm_count", "lonely", "no_support", "female", "race", "educ",
+        "married", "lives_alone", "veteran", "urban")])), 1)
+)
+inc_exc
+capture.output(inc_exc, file = file.path(OUT_DIR, "included_vs_excluded.txt"))
+```
+
+# 6. Table 1: weighted descriptives by PVI level
+
+```{r table1}
+a <- d[d$analytic, ]
+w <- a$`_LLCPWT`
+descr <- a %>%
+  group_by(pvi2) %>%
+  summarise(n_unweighted = n(),
+            w_pct        = sum(`_LLCPWT`),
+            mean_mm      = weighted.mean(mm_count, `_LLCPWT`),
+            mean_cm      = weighted.mean(cm_count, `_LLCPWT`),
+            pct_mm2      = weighted.mean(mm_2plus, `_LLCPWT`),
+            female       = weighted.mean(female, `_LLCPWT`),
+            fmd          = weighted.mean(fmd, `_LLCPWT`, na.rm = TRUE),
+            urban        = weighted.mean(urban, `_LLCPWT`),
+            lives_alone  = weighted.mean(lives_alone, `_LLCPWT`),
+            age80plus    = weighted.mean(age_grp == "80+", `_LLCPWT`),
+            black        = weighted.mean(race == "Black NH", `_LLCPWT`),
+            hispanic     = weighted.mean(race == "Hispanic", `_LLCPWT`),
+            .groups = "drop") %>%
+  mutate(w_pct = w_pct / sum(w_pct))
+overall <- c(n = nrow(a), weighted_pop_millions = sum(w) / 1e6,
+             mean_mm = weighted.mean(a$mm_count, w),
+             mean_cm = weighted.mean(a$cm_count, w),
+             female = weighted.mean(a$female, w),
+             age80plus = weighted.mean(a$age_grp == "80+", w))
+knitr::kable(descr, digits = 3)
+round(overall, 3)
+write.csv(descr, file.path(OUT_DIR, "descriptives.csv"), row.names = FALSE)
+```
+
+# 7. Models
+
+Survey-weighted quasi-Poisson regression with a log link. Exponentiated coefficients are
+count ratios (CRs): the ratio of the mean number of conditions in a PVI group to the
+mean in the low PVI group. Covariates were chosen a priori from the literature and a
+DAG.
+
+```{r models}
+cr <- function(fit, label, pattern = "^pvi2|^pvi4|^fmd|^lonely|^no_support|^stressed|^dissat") {
+  est <- coef(fit); ci <- confint(fit)
+  keep <- grep(pattern, names(est))
+  data.frame(model = label, term = names(est)[keep],
+             CR = round(exp(est[keep]), 3),
+             lo = round(exp(ci[keep, 1]), 3),
+             hi = round(exp(ci[keep, 2]), 3),
+             p  = signif(summary(fit)$coefficients[keep, 4], 3),
+             row.names = NULL)
+}
+
+covs <- "age_grp + female + race + educ + married + lives_alone + veteran + urban + state"
+f <- function(lhs, rhs) as.formula(paste(lhs, "~", rhs))
+
+# Primary outcome: all eight conditions
+m_crude <- svyglm(mm_count ~ pvi2, des, family = quasipoisson())
+m_adj   <- svyglm(f("mm_count", paste("pvi2 +", covs)), des, family = quasipoisson())
+# Secondary outcome: cardiometabolic count
+m_cm    <- svyglm(f("cm_count", paste("pvi2 +", covs)), des, family = quasipoisson())
+
+# Sensitivity analyses
+m_fmd   <- svyglm(f("mm_count", paste("pvi2 + fmd +", covs)),
+                  subset(des, !is.na(fmd)), family = quasipoisson())
+m_inc   <- svyglm(f("mm_count", paste("pvi2 + income +", covs)),
+                  subset(des, !is.na(income)), family = quasipoisson())
+des4        <- subset(des, !is.na(pvi4_n))
+m_pvi4      <- svyglm(f("mm_count", paste("pvi4 +", covs)), des4, family = quasipoisson())
+m_pvi2_same <- svyglm(f("mm_count", paste("pvi2 +", covs)), des4, family = quasipoisson())
+m_items     <- svyglm(f("mm_count", paste("lonely + no_support + stressed + dissat +", covs)),
+                      des4, family = quasipoisson())
+
+results <- bind_rows(
+  cr(m_crude, "Crude"),
+  cr(m_adj,   "Adjusted"),
+  cr(m_cm,    "Cardiometabolic count, adjusted"),
+  cr(m_fmd,   "Adjusted + FMD"),
+  cr(m_inc,   "Adjusted + income"),
+  cr(m_pvi2_same, "2-item PVI, 4-item sample"),
+  cr(m_pvi4,  "4-item PVI (sensitivity)"),
+  cr(m_items, "Items in one model")
+)
+knitr::kable(results)
+write.csv(results, file.path(OUT_DIR, "count_ratios.csv"), row.names = FALSE)
+```
+
+# 8. Trend and effect modification by sex
+
+The trend test enters PVI as a number (0, 1, 2). Effect modification adds a PVI x sex
+interaction and tests the two interaction terms together with a design-based Wald test
+(2 df), for both outcomes. Sex-specific CRs are shown for completeness.
+
+```{r interaction}
+trend_p <- function(lhs) {
+  m <- svyglm(f(lhs, paste("as.numeric(pvi2) +", covs)), des, family = quasipoisson())
+  summary(m)$coefficients["as.numeric(pvi2)", 4]
+}
+
+sex_specific <- function(fit, label) {
+  b <- coef(fit)
+  ctr <- list(
+    men_moderate   = c(pvi2Moderate = 1),
+    men_high       = c(pvi2High = 1),
+    women_moderate = setNames(c(1, 1), c("pvi2Moderate", "pvi2Moderate:female")),
+    women_high     = setNames(c(1, 1), c("pvi2High", "pvi2High:female"))
+  )
+  ctr <- lapply(ctr, function(x) { v <- setNames(rep(0, length(b)), names(b)); v[names(x)] <- x; v })
+  sc <- svycontrast(fit, ctr)
+  est <- coef(sc); se <- SE(sc)
+  data.frame(outcome = label, group = names(est),
+             CR = round(exp(est), 3),
+             lo = round(exp(est - 1.96 * se), 3),
+             hi = round(exp(est + 1.96 * se), 3), row.names = NULL)
+}
+
+m_int_mm <- svyglm(f("mm_count", paste("pvi2 * female +", covs)), des, family = quasipoisson())
+m_int_cm <- svyglm(f("cm_count", paste("pvi2 * female +", covs)), des, family = quasipoisson())
+int_mm <- regTermTest(m_int_mm, ~pvi2:female, method = "Wald")
+int_cm <- regTermTest(m_int_cm, ~pvi2:female, method = "Wald")
+
+tests <- data.frame(
+  outcome = c("All 8 conditions", "Cardiometabolic (4)"),
+  p_trend = signif(c(trend_p("mm_count"), trend_p("cm_count")), 3),
+  p_interaction_sex = signif(c(int_mm$p, int_cm$p), 3)
+)
+knitr::kable(tests)
+int_mm
+int_cm
+
+by_sex <- bind_rows(sex_specific(m_int_mm, "All 8 conditions"),
+                    sex_specific(m_int_cm, "Cardiometabolic (4)"))
+knitr::kable(by_sex)
+
+write.csv(tests, file.path(OUT_DIR, "trend_interaction.csv"), row.names = FALSE)
+write.csv(by_sex, file.path(OUT_DIR, "count_ratios_by_sex.csv"), row.names = FALSE)
+```
+
+Table 2 for the presentation: unadjusted and adjusted CRs, overall and by sex, for both
+outcomes. Sex-specific CRs come from models with a PVI x sex interaction.
+
+```{r table2}
+ov <- function(fit, model, outcome) {
+  t <- c("pvi2Moderate", "pvi2High")
+  est <- coef(fit)[t]; ci <- confint(fit)[t, ]
+  data.frame(model, outcome, group = t, CR = exp(est), lo = exp(ci[, 1]), hi = exp(ci[, 2]), row.names = NULL)
+}
+by_sex_full <- function(fit, model, outcome) {
+  b <- coef(fit)
+  ctr <- list(
+    men_moderate   = c(pvi2Moderate = 1),
+    men_high       = c(pvi2High = 1),
+    women_moderate = setNames(c(1, 1), c("pvi2Moderate", "pvi2Moderate:female")),
+    women_high     = setNames(c(1, 1), c("pvi2High", "pvi2High:female"))
+  )
+  ctr <- lapply(ctr, function(v0) { v <- setNames(rep(0, length(b)), names(b)); v[names(v0)] <- v0; v })
+  sc <- svycontrast(fit, ctr); est <- coef(sc); se <- SE(sc)
+  data.frame(model, outcome, group = names(est), CR = exp(est),
+             lo = exp(est - 1.96 * se), hi = exp(est + 1.96 * se), row.names = NULL)
+}
+m_crude_cm  <- svyglm(cm_count ~ pvi2, des, family = quasipoisson())
+m_crude_int_mm <- svyglm(mm_count ~ pvi2 * female, des, family = quasipoisson())
+m_crude_int_cm <- svyglm(cm_count ~ pvi2 * female, des, family = quasipoisson())
+
+table2 <- bind_rows(
+  ov(m_crude, "crude_overall", "mm_count"),
+  ov(m_adj, "adj_overall", "mm_count"),
+  by_sex_full(m_crude_int_mm, "crude_sex", "mm_count"),
+  by_sex_full(m_int_mm, "adj_sex", "mm_count"),
+  ov(m_crude_cm, "crude_overall", "cm_count"),
+  ov(m_cm, "adj_overall", "cm_count"),
+  by_sex_full(m_crude_int_cm, "crude_sex", "cm_count"),
+  by_sex_full(m_int_cm, "adj_sex", "cm_count")
+)
+table2$CR_95CI <- sprintf("%.2f (%.2f-%.2f)", table2$CR, table2$lo, table2$hi)
+knitr::kable(table2[, c("model", "outcome", "group", "CR_95CI")])
+write.csv(table2, file.path(OUT_DIR, "table2_count_ratios.csv"), row.names = FALSE)
+```
+
+# 9. Model checks
+
+* **Dispersion:** quasi-Poisson estimates a dispersion parameter (about 1 fits Poisson;
+  below 1 is underdispersion; above 1 is overdispersion). A negative binomial model is
+  needed only if overdispersion is strong.
+* **Independence:** respondents in the same primary sampling unit are not independent;
+  the design-based standard errors account for this.
+* **Log-linearity of PVI:** if the log mean count rises evenly across PVI levels, the
+  high-PVI coefficient equals twice the moderate-PVI coefficient. This is tested with a
+  design-based Wald test.
+
+```{r checks}
+loglin <- function(fit, label) {
+  sc <- svycontrast(fit, quote(pvi2High - 2 * pvi2Moderate))
+  z <- coef(sc) / SE(sc)
+  data.frame(outcome = label,
+             dispersion = round(summary(fit)$dispersion[1], 3),
+             high_minus_2x_moderate = round(coef(sc), 4),
+             se = round(SE(sc), 4),
+             p_loglinear = signif(2 * pnorm(-abs(z)), 3), row.names = NULL)
+}
+checks <- bind_rows(loglin(m_adj, "All 8 conditions"),
+                    loglin(m_cm,  "Cardiometabolic (4)"))
+knitr::kable(checks)
+write.csv(checks, file.path(OUT_DIR, "model_checks.csv"), row.names = FALSE)
+```
+
+# 10. Adjusted mean counts
+
+Each respondent is set to each PVI level in turn, and the weighted predicted counts are
+averaged.
+
+```{r adj-means}
+nd <- des$variables[des$variables$analytic, ]
+wt <- nd$`_LLCPWT`
+adj_means <- function(fit) sapply(levels(nd$pvi2), function(lv) {
+  nd$pvi2 <- factor(lv, levels = levels(d$pvi2))
+  weighted.mean(predict(fit, newdata = nd, type = "response"), w = wt)
+})
+am <- data.frame(group = levels(nd$pvi2),
+                 all8_adj_mean = round(adj_means(m_adj), 3),
+                 cardiometabolic_adj_mean = round(adj_means(m_cm), 3),
+                 row.names = NULL)
+knitr::kable(am)
+write.csv(am, file.path(OUT_DIR, "adjusted_means.csv"), row.names = FALSE)
+```
+
+# 11. Multiple imputation (sensitivity)
+
+Imputes PVI items, the eight conditions and covariates among all eligible respondents
+(aged 65+), with state and the log survey weight in the imputation model, using
+chained equations (`mice`, `r M_IMP` datasets, 10 iterations). The condition counts and
+PVI are rebuilt in each dataset, the survey-weighted models are fitted, and results are
+pooled with Rubin's rules. This assumes data are missing at random.
+
+```{r mi, eval = params$run_mi}
+cond <- c("htn", "chd", "strk", "asth", "copd", "ckd", "arth", "dm")
+bin  <- c(cond, "lonely", "no_support", "female", "married",
+          "lives_alone", "veteran", "urban")
+elig <- d %>%
+  filter(age65) %>%
+  transmute(PSU = `_PSU`, STSTR = `_STSTR`, WT = `_LLCPWT`,
+            logwt = log(`_LLCPWT`), state = droplevels(state), age_grp, race, educ,
+            across(all_of(bin), ~ factor(.x, levels = 0:1)))
+
+meth <- make.method(elig)
+meth[c("PSU", "STSTR", "WT", "logwt", "state", "age_grp")] <- ""
+pred <- make.predictorMatrix(elig)
+pred[, c("PSU", "STSTR", "WT")] <- 0
+
+imp <- mice(elig, m = M_IMP, maxit = 10, method = meth,
+            predictorMatrix = pred, seed = 2023, printFlag = FALSE)
+if (!is.null(imp$loggedEvents)) print(unique(imp$loggedEvents[, c("meth", "out")]))
+
+to_int <- function(x) as.integer(as.character(x))
+implist <- lapply(seq_len(M_IMP), function(i) {
+  x <- complete(imp, i)
+  x[bin] <- lapply(x[bin], to_int)
+  x$mm_count <- rowSums(x[cond])
+  x$cm_count <- x$htn + x$chd + x$strk + x$dm
+  x$pvi2 <- factor(x$lonely + x$no_support, levels = 0:2,
+                   labels = c("Low", "Moderate", "High"))
+  x
+})
+mi_des <- svydesign(ids = ~PSU, strata = ~STSTR, weights = ~WT, nest = TRUE,
+                    data = imputationList(implist))
+
+mi_cr <- function(fo, label) {
+  fits <- with(mi_des, svyglm(fo, family = quasipoisson()))
+  pooled <- MIcombine(fits)
+  est <- coef(pooled); ci <- confint(pooled)
+  keep <- grep("^pvi2", names(est))
+  se <- sqrt(diag(vcov(pooled)))[keep]
+  data.frame(model = label, term = names(est)[keep],
+             CR = round(exp(est[keep]), 3),
+             lo = round(exp(ci[keep, 1]), 3),
+             hi = round(exp(ci[keep, 2]), 3),
+             p  = signif(2 * pnorm(-abs(est[keep] / se)), 3),
+             row.names = NULL)
+}
+mi_results <- bind_rows(
+  mi_cr(f("mm_count", paste("pvi2 +", covs)), "MI: adjusted"),
+  mi_cr(f("cm_count", paste("pvi2 +", covs)), "MI: cardiometabolic")
+)
+mi_results$n <- nrow(elig)
+mi_results$m <- M_IMP
+write.csv(mi_results, file.path(OUT_DIR, "count_ratios_MI.csv"), row.names = FALSE)
+```
+
+```{r mi-show, cache = FALSE}
+mi_file <- file.path(OUT_DIR, "count_ratios_MI.csv")
+if (file.exists(mi_file)) knitr::kable(read.csv(mi_file)) else cat("MI not run yet.\n")
+```
+
+# 12. Figures for the presentation
+
+Figure 1 (sample flow), Figure 3 (mean counts by PVI) and Figure 4 (count ratios across
+analyses), drawn in base R from the saved output files and saved to `output/figures/`.
+Figure 2 (the DAG) was drawn in DAGitty (https://www.dagitty.net).
+
+```{r figures}
+# Figures for the presentation, drawn in base R from the saved output files.
+fig_dir <- file.path(OUT_DIR, "figures")
+dir.create(fig_dir, showWarnings = FALSE)
+red <- "#C00000"
+
+# Helpers: a box with centred text, and an arrow
+bx <- function(x, y, w, h, lab, cex = 1, font = 1, col = "black", lwd = 1.2) {
+  rect(x - w / 2, y - h / 2, x + w / 2, y + h / 2, lwd = lwd)
+  text(x, y, lab, cex = cex, font = font, col = col)
+}
+arw <- function(x0, y0, x1, y1, lty = 1) arrows(x0, y0, x1, y1, length = 0.1, lwd = 1.2, lty = lty)
+
+# ---- Figure 1: flow diagram ----
+fl <- read.csv(file.path(OUT_DIR, "flow.csv"))
+n_all <- 433323   # all 2023 BRFSS respondents (printed in section 0 when the CDC file is read)
+n <- c(n_all, fl$n)
+fmt <- function(x) format(x, big.mark = ",")
+main_lab <- c(paste0("All 2023 BRFSS respondents\nn = ", fmt(n[1])),
+              paste0("Respondents in 33 states and DC that\nfielded the SDOH module, n = ", fmt(n[2])),
+              paste0("Adults aged 65 and older\nn = ", fmt(n[3])),
+              paste0("Answered both PVI items\nn = ", fmt(n[4])),
+              paste0("Analytic sample\nn = ", fmt(n[5])))
+excl_lab <- c(paste0("Excluded: not in a module\njurisdiction, n = ", fmt(n[1] - n[2])),
+              paste0("Excluded: younger than 65\nn = ", fmt(n[2] - n[3])),
+              paste0("Excluded: missing loneliness or\nsupport item, n = ", fmt(n[3] - n[4])),
+              paste0("Excluded: missing a condition\nor covariate, n = ", fmt(n[4] - n[5])))
+png(file.path(fig_dir, "fig1_flow.png"), width = 11, height = 7, units = "in", res = 220)
+par(mar = c(0, 0, 0, 0)); plot.new(); plot.window(xlim = c(0.2, 11), ylim = c(0.15, 6.95))
+ys <- c(6.4, 5.0, 3.6, 2.2, 0.8); xm <- 3.0
+for (i in 1:5) {
+  last <- i == 5
+  bx(xm, ys[i], 5.4, 1.0, main_lab[i], cex = 1.5, font = ifelse(last, 2, 1),
+     col = ifelse(last, red, "black"), lwd = ifelse(last, 2, 1.2))
+  if (i < 5) {
+    arw(xm, ys[i] - 0.5, xm, ys[i + 1] + 0.5)
+    ym <- (ys[i] + ys[i + 1]) / 2
+    arw(xm, ym, 6.6, ym)
+    bx(8.75, ym, 4.3, 0.9, excl_lab[i], cex = 1.35)
+  }
+}
+dev.off()
+
+# ---- Figure 3: mean number of chronic conditions by PVI ----
+de <- read.csv(file.path(OUT_DIR, "descriptives.csv"))
+am <- read.csv(file.path(OUT_DIR, "adjusted_means.csv"))
+png(file.path(fig_dir, "fig3_means.png"), width = 6.4, height = 4.6, units = "in", res = 220)
+par(mar = c(4.5, 4.8, 1, 1), bty = "l", las = 1)
+plot(1:3, de$mean_mm, type = "b", pch = 17, col = "grey55", lwd = 1.6, cex = 1.3,
+     ylim = c(1.5, 2.4), xlim = c(0.8, 3.2), xaxt = "n",
+     xlab = "Psychosocial vulnerability (PVI)", ylab = "Mean number of chronic conditions")
+lines(1:3, am$all8_adj_mean, type = "b", pch = 19, lwd = 1.6, cex = 1.3)
+axis(1, at = 1:3, labels = c("Low", "Moderate", "High"))
+legend("topleft", c("Unadjusted", "Adjusted"), pch = c(17, 19), col = c("grey55", "black"),
+       lwd = 1.6, bty = "n")
+dev.off()
+
+# ---- Figure 4: count ratios across main and sensitivity analyses ----
+cr_all <- read.csv(file.path(OUT_DIR, "count_ratios.csv"))
+pick <- function(d, m) d[d$model == m & d$term %in% c("pvi2Moderate", "pvi2High"), c("CR", "lo", "hi")]
+rows <- list("Main (adjusted)"            = pick(cr_all, "Adjusted"),
+             "+ Frequent mental distress" = pick(cr_all, "Adjusted + FMD"),
+             "+ Household income"         = pick(cr_all, "Adjusted + income"))
+mi_path <- file.path(OUT_DIR, "count_ratios_MI.csv")
+if (file.exists(mi_path)) rows[["Multiple imputation"]] <- pick(read.csv(mi_path), "MI: adjusted")
+rows[["Cardiometabolic outcome"]] <- pick(cr_all, "Cardiometabolic count, adjusted")
+png(file.path(fig_dir, "fig4_forest.png"), width = 7.4, height = 4.6, units = "in", res = 220)
+par(mar = c(4.5, 13, 2.5, 1), las = 1)
+k <- length(rows)
+plot(NA, xlim = c(0.97, 1.33), ylim = c(0.5, k + 0.5), yaxt = "n", bty = "n",
+     xlab = "Count ratio (95% CI) vs low PVI", ylab = "")
+abline(v = 1, lty = 2, col = "grey40")
+for (i in seq_len(k)) {
+  y <- k - i + 1; r <- rows[[i]]
+  segments(r$lo, y + c(0.15, -0.15), r$hi, y + c(0.15, -0.15), lwd = 1.4)
+  points(r$CR, y + c(0.15, -0.15), pch = c(21, 19), bg = "white", cex = 1.4)
+}
+axis(2, at = k:1, labels = names(rows), tick = FALSE)
+legend("top", inset = -0.12, xpd = TRUE, horiz = TRUE, bty = "n",
+       legend = c("Moderate PVI", "High PVI"), pch = c(21, 19), pt.bg = "white")
+dev.off()
+
+list.files(fig_dir)
+```
+
+# 13. Session information
+
+```{r session, cache = FALSE}
+sessionInfo()
+```
