@@ -20,6 +20,7 @@ de-identified.
   the 34 module jurisdictions, 29 variables). It is an extract of the full CDC file
   (`LLCP2023.XPT`, about 1 GB), which is too large for GitHub.
 - `analysis.Rmd`: R Markdown code for the full analysis
+- `analysis.html`: knitted output of `analysis.Rmd`, with all results (download and open in a browser)
 - `README.md`: this file
 
 Running the code creates an `output/` folder with the result tables and figures.
